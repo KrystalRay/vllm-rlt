@@ -78,11 +78,13 @@ class LoopBatchBuilder:
             for item in self.queues.ready_core_work:
                 by_key[item.depth, block_batch_key(item)].append(item)
             groups = by_key.values()
-        # Among equally entitled heads, choose the one waiting longest.
+        # Among equally entitled heads, choose the one waiting longest (draining
+        # deeper Ouro passes first so adaptive decode batches re-coalesce at depth 0).
         return sorted(
             groups,
             key=lambda group: (
                 group[0].priority_key,
+                0 if self.scheduler.layout.has_coda else -group[0].depth,
                 group[0].ready_since_dispatch,
                 group[0].request_sort_key(),
             ),
@@ -367,16 +369,70 @@ class LoopBatchBuilder:
             return
         preferred = {id(i) for i in prefer}
         groups = self.core_groups
+        if not self.scheduler.layout.has_coda:
+            num_loops = self.scheduler.layout.num_loops
+            split: list[list[ReadyWork]] = []
+            for group in groups:
+                if group[0].depth == 0:
+                    dec = [item for item in group if not item.prefill]
+                    pre = [item for item in group if item.prefill]
+                    can_merge_fused = self.scheduler.fuse_ouro_prefill and all(
+                        (
+                            (
+                                item.state.request.loop_params.target_loops
+                                or item.state.request.loop_params.max_loops
+                                or num_loops
+                            )
+                            == num_loops
+                            and not (
+                                item.state.request.loop_params.exit_threshold is not None
+                                and item.state.request.loop_params.exit_threshold < 1.0
+                            )
+                        )
+                        for item in dec
+                    )
+                    if (
+                        dec
+                        and pre
+                        and not can_merge_fused
+                        and (
+                            required_work is None
+                            or not required_work.prefill
+                            or all(item.progress is None for item in dec)
+                        )
+                    ):
+                        split.extend((dec, pre))
+                        continue
+                split.append(group)
+            groups = split
         if len(groups) > 1 and not full_only and not preferred and required_work is None:
-            groups = sorted(
-                groups,
-                key=lambda g: (
-                    g[0].priority_key,
-                    -min(len(g), self.max_num_spans),
-                    -g[0].depth,
-                    g[0].ready_since_dispatch,
-                ),
-            )
+            if not self.scheduler.layout.has_coda:
+                depth0_decodes = sum(len(g) for g in groups if g[0].depth == 0 and not g[0].prefill)
+                prefill_coalesce_steps = 6 if depth0_decodes >= 16 else 0
+                groups = sorted(
+                    groups,
+                    key=lambda g: (
+                        g[0].priority_key,
+                        -g[0].depth,
+                        not (
+                            g[0].prefill
+                            and self.scheduler._num_dispatches - g[0].ready_since_dispatch
+                            >= prefill_coalesce_steps
+                        ),
+                        -min(len(g), self.max_num_spans),
+                        g[0].ready_since_dispatch,
+                    ),
+                )
+            else:
+                groups = sorted(
+                    groups,
+                    key=lambda g: (
+                        g[0].priority_key,
+                        -min(len(g), self.max_num_spans),
+                        -g[0].depth,
+                        g[0].ready_since_dispatch,
+                    ),
+                )
         elif len(groups) > 1 and cross and not preferred and required_work is None:
             groups = sorted(
                 groups,

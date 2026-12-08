@@ -13,8 +13,9 @@ import torch
 def scheduler_factory():
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1 import kv_cache_interface as kvi
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from vllm_rlt.config import LoopRuntimeConfig
     from vllm_rlt.core.async_scheduler import LoopAsyncScheduler
@@ -28,6 +29,8 @@ def scheduler_factory():
         speculate=False,
         pipeline=False,
         prefill_lookahead=False,
+        adaptive_lookahead=False,
+        fuse_ouro_prefill=False,
         shared_kv=False,
         long_prefill_token_threshold=0,
         prefill_window=None,
@@ -82,23 +85,52 @@ def scheduler_factory():
                 **(additional_config or {}),
             },
         )
-        spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
-        groups = [KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})]
-        if sliding_window is not None:
-            groups.append(
-                KVCacheGroup.from_layers(
-                    {
-                        "window": SlidingWindowManager.layer_config(
-                            spec, sliding_window=sliding_window
-                        )
-                    }
-                )
+        if hasattr(kvi, "KVCacheGroup"):
+            spec = kvi.AttentionSpec(
+                block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16
             )
+            groups = [
+                kvi.KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})
+            ]
+            if sliding_window is not None:
+                groups.append(
+                    kvi.KVCacheGroup.from_layers(
+                        {
+                            "window": SlidingWindowManager.layer_config(
+                                spec, sliding_window=sliding_window
+                            )
+                        }
+                    )
+                )
+        else:
+            groups = [
+                kvi.KVCacheGroupSpec(
+                    ["test"],
+                    kvi.FullAttentionSpec(
+                        block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16
+                    ),
+                )
+            ]
+            if sliding_window is not None:
+                groups.append(
+                    kvi.KVCacheGroupSpec(
+                        ["window"],
+                        kvi.SlidingWindowSpec(
+                            block_size=4,
+                            num_kv_heads=1,
+                            head_size=64,
+                            dtype=torch.float16,
+                            sliding_window=sliding_window,
+                        ),
+                    )
+                )
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
         overrides = {
             "prefill_window": prefill_window,
             "decode_pipeline": pipeline,
             "async_prefill_lookahead": prefill_lookahead,
+            "async_adaptive_lookahead": adaptive_lookahead,
+            "fuse_ouro_prefill": fuse_ouro_prefill,
             "split_prefill_coda": split_prefill_coda,
             **(runtime_overrides or {}),
         }

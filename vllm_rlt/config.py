@@ -18,6 +18,8 @@ class LoopRuntimeConfig:
     prefill_window: int | None = None
     decode_pipeline: bool = False
     async_prefill_lookahead: bool = True
+    async_adaptive_lookahead: bool = True
+    fuse_ouro_prefill: bool = True
     unified_coda: bool = True
     cross_depth_decode: bool = True
     split_prefill_coda: bool = False

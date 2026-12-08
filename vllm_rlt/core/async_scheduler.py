@@ -9,10 +9,39 @@ from vllm_rlt.core.state import _RequestState, _SpanProgress
 class LoopAsyncScheduler(LoopScheduler):
     def _get_pending_coda_for_lookahead(self, state: _RequestState) -> _SpanProgress | None:
         request = state.request
-        if not self.layout.has_coda or len(state.spans) != 1:
+        if len(state.spans) != 1:
             return None
         work = next(iter(state.spans.values()))
         if work.next_op is not None:
+            return None
+        if not self.layout.has_coda:
+            if (
+                work.prefill
+                and self.fuse_ouro_prefill
+                and self.async_prefill_lookahead
+                and not work.produces_token
+                and work.depth_limit > 1
+                and not request.num_output_tokens
+                and work.token_start + work.token_count < request.num_prompt_tokens
+            ):
+                return work
+            if (
+                (not work.prefill or self.fuse_ouro_prefill)
+                and work.depth_limit > 1
+                and (
+                    not work.adaptive
+                    or (
+                        self.async_adaptive_lookahead
+                        and not self.trace_steps
+                        and request.loop_params.exit_threshold is not None
+                    )
+                )
+                and work.produces_token
+                and request.num_output_placeholders == 1
+                and request.num_output_tokens + request.num_output_placeholders < request.max_tokens
+                and request.num_tokens + 1 < self.max_model_len
+            ):
+                return work
             return None
         if (
             self.self_speculation
